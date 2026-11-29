@@ -16,13 +16,11 @@ Swift 6 toolchain.
 git clone https://github.com/jeremyhiggs/applereminders.git
 cd applereminders
 git checkout v0.2.0
-make release
 make install   # installs reminders in /usr/local/bin (override with PREFIX=...)
 ```
 
-With [mise](https://mise.jdx.dev/), run `mise run release` to build or
-`mise run check` to build and test. The installed CLI is named `reminders`,
-which is also the name used by keith/reminders-cli.
+The installed CLI is named `reminders`, which is also the name used by
+keith/reminders-cli.
 
 Maintainers publish releases through CI by updating the CLI version and
 [changelog](CHANGELOG.md) on `main`. Enable release immutability in the
@@ -159,6 +157,7 @@ script against it.
 ```sh
 make check    # canonical: swift build + swift test
 make build    # debug build
+make release  # release build
 make test     # test suite only
 bash scripts/mcp-freshness-smoke.sh   # e2e freshness check (needs TCC grant)
 ```
@@ -195,9 +194,9 @@ reminders agent uninstall
 reminders agent install --tailscale-serve-path /reminders
 ```
 
-From a source checkout, `mise run agent:install`, `mise run agent:status`, and
-`mise run agent:uninstall` use the locally built executable. The installer
-copies the executable to its own release directory under
+From a source checkout, run `make release` and use `.build/release/reminders`
+in place of `reminders` in the commands above. The installer copies the
+executable to its own release directory under
 `~/Library/Application Support/reminders-mcp/releases` and keeps existing
 LaunchAgent server options on upgrade. It checks access by
 asking the installed server to read Reminders lists over authenticated MCP.
