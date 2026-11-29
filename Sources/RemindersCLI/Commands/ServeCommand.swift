@@ -66,21 +66,18 @@ struct ServeCommand: AsyncParsableCommand {
             return
         }
 
-        let token = try TokenFile.load(from: tokenFile)
-        let host = try resolveBindHost(override: bind, interfaces: systemInterfaces())
+        let configuration = try serverConfiguration()
         let store = RemindersStore()
-        let app = buildApplication(
-            store: store,
-            configuration: ServerConfiguration(
-                host: host,
-                port: port,
-                token: token,
-                externalBasePath: externalBasePath
-            )
-        )
+        let app = buildApplication(store: store, configuration: configuration)
         FileHandle.standardError.write(
-            Data("Serving on http://\(host):\(port) (MCP at /mcp, REST under /api)\n".utf8)
+            Data("Serving on http://\(configuration.host):\(configuration.port) (MCP at /mcp, REST under /api)\n".utf8)
         )
         try await app.runService()
+    }
+
+    func serverConfiguration() throws -> ServerConfiguration {
+        let token = try TokenFile.load(from: tokenFile)
+        let host = try resolveBindHost(override: bind, interfaces: systemInterfaces())
+        return ServerConfiguration(host: host, port: port, token: token, externalBasePath: externalBasePath)
     }
 }
