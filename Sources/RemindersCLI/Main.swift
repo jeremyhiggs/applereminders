@@ -11,6 +11,7 @@ struct RemindersTool: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "reminders",
         abstract: "Interact with macOS Reminders from the command line",
+        version: "0.2.0",
         subcommands: [
             ShowListsCommand.self,
             ShowCommand.self,
