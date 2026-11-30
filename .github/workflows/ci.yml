@@ -1,5 +1,4 @@
-# ABOUTME: Continuous integration — builds and tests every push to main and every PR.
-# ABOUTME: Runs on macOS 15 for the Swift 6 toolchain (matches release.yml).
+# ABOUTME: Builds and tests Swift, then publishes source on version bumps to main.
 name: CI
 
 on:
@@ -23,3 +22,24 @@ jobs:
         run: swift build
       - name: Test
         run: swift test
+      - name: Build release executable
+        run: swift build -c release
+
+  release:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the tested commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Publish an immutable GitHub release on a version bump
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/publish-release.sh

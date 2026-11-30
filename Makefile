@@ -7,7 +7,7 @@ BUILD_DIR = .build
 RELEASE_BIN = $(BUILD_DIR)/release/reminders
 DEBUG_BIN = $(BUILD_DIR)/debug/reminders
 
-.PHONY: all build release test check install uninstall clean lint run tag
+.PHONY: all build release test check install uninstall clean lint run
 
 all: build
 
@@ -38,8 +38,3 @@ lint:
 
 run: build
 	$(DEBUG_BIN) --help
-
-tag: test
-	@if [ -z "$(VERSION)" ]; then echo "Usage: make tag VERSION=v1.0.0"; exit 1; fi
-	git tag -a $(VERSION) -m "Release $(VERSION)"
-	git push origin $(VERSION)

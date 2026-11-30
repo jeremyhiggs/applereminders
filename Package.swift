@@ -45,6 +45,7 @@ let package = Package(
                     "-Xlinker", "__TEXT",
                     "-Xlinker", "__info_plist",
                     "-Xlinker", "Sources/RemindersCLI/Resources/Info.plist",
+                    "-Xlinker", "-rpath", "-Xlinker", "@executable_path",
                 ]),
             ]
         ),

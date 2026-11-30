@@ -8,28 +8,23 @@ MCP client can manage your reminders too.
 
 ## Install
 
-### Homebrew
+GitHub releases contain the source for the tested commit. Build on your Mac to
+avoid distributing an unnotarized executable. You need macOS 14 or later and a
+Swift 6 toolchain.
 
 ```sh
-brew install harperreed/tap/applereminders
-```
-
-The binary installs as `reminders`. Heads up: keith/reminders-cli installs a
-binary with the same name, so pick one or the other.
-
-If macOS Gatekeeper blocks the downloaded binary:
-
-```sh
-xattr -d com.apple.quarantine "$(which reminders)"
-```
-
-### From source
-
-```sh
-git clone https://github.com/harperreed/applereminders.git
+git clone https://github.com/jeremyhiggs/applereminders.git
 cd applereminders
-make install   # release build into /usr/local/bin (override with PREFIX=...)
+git checkout v0.2.0
+make install   # installs reminders in /usr/local/bin (override with PREFIX=...)
 ```
+
+The installed CLI is named `reminders`, which is also the name used by
+keith/reminders-cli.
+
+Maintainers publish releases through CI by updating the CLI version and
+[changelog](CHANGELOG.md) on `main`. Enable release immutability in the
+repository's GitHub settings before the first source-only release.
 
 ## Reminders access (TCC)
 
@@ -162,6 +157,7 @@ script against it.
 ```sh
 make check    # canonical: swift build + swift test
 make build    # debug build
+make release  # release build
 make test     # test suite only
 bash scripts/mcp-freshness-smoke.sh   # e2e freshness check (needs TCC grant)
 ```
@@ -198,19 +194,17 @@ reminders agent uninstall
 reminders agent install --tailscale-serve-path /reminders
 ```
 
-`agent install` copies the executable to
-`~/Library/Application Support/reminders-mcp/reminders` and points the LaunchAgent
-at that copy. You can move, clean, or rebuild the checkout without changing the
-running agent. To update the agent, run `agent install` from the new build with
-the same options. If installation fails, it restores the previous executable
-and LaunchAgent. `agent uninstall` leaves the installed executable, token, and logs.
-
-After installation, run the installed copy once in Terminal to grant Reminders
-access if macOS prompts:
-
-```bash
-"$HOME/Library/Application Support/reminders-mcp/reminders" show-lists
-```
+From a source checkout, run `make release` and use `.build/release/reminders`
+in place of `reminders` in the commands above. The installer copies the
+executable to its own release directory under
+`~/Library/Application Support/reminders-mcp/releases` and keeps existing
+LaunchAgent server options on upgrade. It checks access by
+asking the installed server to read Reminders lists over authenticated MCP.
+Approve access only if macOS prompts. If the read fails, the installer exits
+with an error and restores the previous LaunchAgent if one was installed.
+Check System Settings under Privacy & Security > Reminders before retrying a
+permission failure. `agent uninstall` leaves the installed executable, token,
+and logs.
 
 `serve --generate-token` prints the token once, but it is not ephemeral: it is
 saved to `~/.config/reminders-mcp/token` and you can read it back anytime with
@@ -224,10 +218,9 @@ without one. `--bind` overrides the interface, `--port` overrides the default
 7364, and `--token-file` overrides the token path
 (`~/.config/reminders-mcp/token`).
 
-The server's default external base path is `/`. Omitting
-`--tailscale-serve-path` preserves the existing behavior: the LaunchAgent runs
-`reminders serve` with no extra arguments and binds directly to the Mac's
-Tailscale interface.
+The server's default external base path is `/`. A first install without
+`--tailscale-serve-path` binds directly to the Mac's Tailscale interface.
+On upgrade, omitting the flag keeps the existing bind and Serve path.
 
 When `--tailscale-serve-path` is set, the LaunchAgent binds to
 `127.0.0.1:7364` instead and registers only that path with Tailscale Serve. For
@@ -304,11 +297,8 @@ Dates accept the CLI formats (`today`, `tomorrow`, `next week`, `2030-01-15`,
   headers also require a preflight that this server does not authorize, so the
   request never reaches a reminder route.
 - Request logs are one line each (method, path, status, duration); bodies and tokens are never logged.
-- launchd caveat: macOS ties Reminders access to the binary's path and
-  signature. Updating the installed copy can silently re-trigger the
-  permission prompt, which nobody sees under launchd; the server then fails
-  until you run the binary by hand and re-grant access. `reminders agent
-  status` shows the last exit state.
+- macOS can ask for Reminders access again when you install a new executable.
+  `reminders agent status` shows the LaunchAgent's last exit state.
 
 ### Smoke test
 

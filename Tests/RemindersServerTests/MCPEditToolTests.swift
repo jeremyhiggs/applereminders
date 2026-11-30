@@ -2,6 +2,7 @@
 // ABOUTME: Exercises due date set/clear, priority, moves, and completed targeting via JSON-RPC.
 
 import Foundation
+import RemindersCore
 import RemindersTestSupport
 import Testing
 
@@ -11,7 +12,7 @@ import Testing
 struct MCPEditToolTests {
 
     @Test("edit_reminder sets a due date")
-    func editSetsDueDate() async {
+    func editSetsDueDate() async throws {
         let backend = FakeEventStoreBackend()
         let cal = backend.addCalendar(named: "Inbox")
         backend.addReminder(title: "task", in: cal)
@@ -22,7 +23,14 @@ struct MCPEditToolTests {
             backend: backend
         )
         #expect(toolIsError(responses[0]) == false)
-        #expect(toolText(responses[0]).contains("2026-12-31"))
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let reminder = try decoder.decode(ReminderItem.self, from: Data(toolText(responses[0]).utf8))
+        let localMidnight = try #require(DateComponents(
+            calendar: Calendar(identifier: .gregorian), timeZone: .current,
+            year: 2026, month: 12, day: 31
+        ).date)
+        #expect(reminder.dueDate == localMidnight)
     }
 
     @Test("edit_reminder clears a due date")

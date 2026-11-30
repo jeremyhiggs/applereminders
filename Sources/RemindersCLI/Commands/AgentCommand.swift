@@ -2,17 +2,14 @@
 // ABOUTME: Writes the LaunchAgent plist and drives launchctl for always-on serving.
 
 import ArgumentParser
+import CryptoKit
 import Foundation
+import MachO
 import RemindersServer
 
 struct AgentCommand: ParsableCommand {
     static let localBindHost = "127.0.0.1"
     static let tailscaleHTTPSPort = 443
-
-    struct LaunchAgentSnapshot {
-        let plistContents: String?
-        let wasLoaded: Bool
-    }
 
     static let configuration = CommandConfiguration(
         commandName: "agent",
@@ -23,15 +20,12 @@ struct AgentCommand: ParsableCommand {
     /// Runs launchctl with the given arguments, returning status and combined output.
     @discardableResult
     static func launchctl(_ arguments: [String]) throws -> (status: Int32, output: String) {
-        try runCommand(executablePath: "/bin/launchctl", arguments: arguments)
+        try runProcess("/bin/launchctl", arguments)
     }
 
-    private static func runCommand(
-        executablePath: String,
-        arguments: [String]
-    ) throws -> (status: Int32, output: String) {
+    private static func runProcess(_ path: String, _ arguments: [String]) throws -> (status: Int32, output: String) {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: executablePath)
+        process.executableURL = URL(fileURLWithPath: path)
         process.arguments = arguments
         let pipe = Pipe()
         process.standardOutput = pipe
@@ -45,10 +39,7 @@ struct AgentCommand: ParsableCommand {
     /// Runs the Tailscale CLI inherited from the installer's shell environment.
     @discardableResult
     static func tailscale(_ arguments: [String]) throws -> (status: Int32, output: String) {
-        try runCommand(
-            executablePath: "/usr/bin/env",
-            arguments: ["tailscale"] + arguments
-        )
+        try runProcess("/usr/bin/env", ["tailscale"] + arguments)
     }
 
     static func tailscaleServeArguments(path: String) -> [String] {
@@ -103,77 +94,6 @@ struct AgentCommand: ParsableCommand {
         return try tailscaleServePath(plistContents: contents)
     }
 
-    static func bootstrapLaunchAgent(errorPrefix: String) throws {
-        let result = try launchctl([
-            "bootstrap", "gui/\(getuid())", LaunchAgent.plistPath,
-        ])
-        guard result.status == 0 else {
-            throw ValidationError(
-                "\(errorPrefix) (\(result.status)): \(result.output)"
-            )
-        }
-    }
-
-    static func captureLaunchAgentSnapshot() throws -> LaunchAgentSnapshot {
-        let plistContents: String?
-        if FileManager.default.fileExists(atPath: LaunchAgent.plistPath) {
-            plistContents = try String(contentsOfFile: LaunchAgent.plistPath, encoding: .utf8)
-        } else {
-            plistContents = nil
-        }
-        let loaded = try launchctl(["print", serviceTarget]).status == 0
-        guard plistContents != nil || !loaded else {
-            throw ValidationError(
-                "Cannot safely reinstall \(LaunchAgent.label): the service is loaded but its plist is missing."
-            )
-        }
-        return LaunchAgentSnapshot(plistContents: plistContents, wasLoaded: loaded)
-    }
-
-    static func restoreLaunchAgent(_ snapshot: LaunchAgentSnapshot) throws {
-        try unloadIfLoaded()
-        if let plistContents = snapshot.plistContents {
-            try plistContents.write(
-                toFile: LaunchAgent.plistPath,
-                atomically: true,
-                encoding: .utf8
-            )
-            if snapshot.wasLoaded {
-                try bootstrapLaunchAgent(errorPrefix: "launchctl rollback bootstrap failed")
-            }
-        } else if FileManager.default.fileExists(atPath: LaunchAgent.plistPath) {
-            try FileManager.default.removeItem(atPath: LaunchAgent.plistPath)
-        }
-    }
-
-    static func performInstallation(
-        changes: () throws -> Void,
-        rollback: () throws -> Void
-    ) throws {
-        do {
-            try changes()
-        } catch {
-            do {
-                try rollback()
-            } catch let rollbackError {
-                throw ValidationError(
-                    "Installation failed: \(error). Rollback also failed: \(rollbackError)"
-                )
-            }
-            throw error
-        }
-    }
-
-    /// Atomic replacement also works when updating the currently running executable.
-    static func installExecutable(contents: Data, atPath path: String) throws {
-        try FileManager.default.createDirectory(
-            atPath: (path as NSString).deletingLastPathComponent,
-            withIntermediateDirectories: true
-        )
-        try contents.write(to: URL(fileURLWithPath: path), options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
-    }
-
     /// The launchd service target for the current user's GUI domain.
     static var serviceTarget: String {
         "gui/\(getuid())/\(LaunchAgent.label)"
@@ -191,18 +111,198 @@ struct AgentCommand: ParsableCommand {
     }
 
     /// Unloads the service when present while keeping the operation idempotent.
-    static func unloadIfLoaded() throws {
+    @discardableResult
+    static func unloadIfLoaded() throws -> Bool {
         let result = try launchctl(["bootout", serviceTarget])
-        guard result.status != 0 else { return }
         let probe = try launchctl(["print", serviceTarget])
         try validateBootout(
             status: result.status,
             output: result.output,
             serviceStillLoaded: probe.status == 0
         )
+        guard result.status == 0 else { return false }
+
+        // bootout can return while launchd is still removing the job.
+        var stillLoaded = probe.status == 0
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(5)
+        while stillLoaded, clock.now < deadline {
+            Thread.sleep(forTimeInterval: 0.1)
+            stillLoaded = try launchctl(["print", serviceTarget]).status == 0
+        }
+        guard !stillLoaded else {
+            throw ValidationError("The previous LaunchAgent is still loaded after bootout.")
+        }
+        return true
     }
 
-    struct Install: ParsableCommand {
+    private static func bootstrap() throws {
+        let (status, output) = try launchctl(["bootstrap", "gui/\(getuid())", LaunchAgent.plistPath])
+        guard status == 0 else {
+            throw ValidationError("launchctl bootstrap failed (\(status)): \(output)")
+        }
+    }
+
+    private static func progress(_ message: String) {
+        FileHandle.standardError.write(Data("\(message)\n".utf8))
+    }
+
+    private static func listenerHost(port: Int) async throws -> String {
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(5)
+        repeat {
+            let service = try launchctl(["print", serviceTarget])
+            let pid = service.output.split(whereSeparator: \.isNewline)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .first { $0.hasPrefix("pid = ") }
+                .flatMap { Int($0.dropFirst("pid = ".count)) }
+            if service.status == 0, let pid {
+                // Confirm which process owns the listener before sending the bearer token.
+                let listener = try runProcess("/usr/sbin/lsof", [
+                    "-nP", "-a", "-p", String(pid),
+                    "-iTCP:\(port)", "-sTCP:LISTEN", "-Fnt"
+                ])
+                if listener.status == 0 {
+                    var loopback = "127.0.0.1"
+                    let suffix = ":\(port)"
+                    for field in listener.output.split(whereSeparator: \.isNewline) {
+                        if field == "tIPv6" { loopback = "[::1]" }
+                        if field == "tIPv4" { loopback = "127.0.0.1" }
+                        if field.hasPrefix("n"), field.hasSuffix(suffix) {
+                            let host = String(field.dropFirst().dropLast(suffix.count))
+                            return host == "*" ? loopback : host
+                        }
+                    }
+                }
+            }
+            try await clock.sleep(for: .milliseconds(250))
+        } while clock.now < deadline
+        throw ValidationError("The LaunchAgent did not start listening at its configured address.")
+    }
+
+    static func install(
+        from executable: URL,
+        releases: URL,
+        plist: URL,
+        tailscaleServePath: String?,
+        isLoaded: () throws -> Bool,
+        stop: () throws -> Bool,
+        start: () throws -> Void,
+        check: (ServerConfiguration) async throws -> Void
+    ) async throws {
+        let files = FileManager.default
+        try files.createDirectory(at: releases, withIntermediateDirectories: true,
+                                  attributes: [.posixPermissions: 0o700])
+        let lock = open(releases.path, O_RDONLY | O_DIRECTORY)
+        guard lock >= 0 else { throw ValidationError("Could not open the LaunchAgent install lock.") }
+        defer { close(lock) }
+        guard flock(lock, LOCK_EX | LOCK_NB) == 0 else {
+            throw ValidationError("Another LaunchAgent installation is in progress.")
+        }
+
+        let binary = try Data(contentsOf: executable)
+        let digest = SHA256.hash(data: binary).map { String(format: "%02x", $0) }.joined()
+        let release = releases.appendingPathComponent(digest, isDirectory: true)
+        let installed = release.appendingPathComponent("reminders")
+        progress("Preparing the LaunchAgent release.")
+        try files.createDirectory(at: release, withIntermediateDirectories: true)
+        if !files.fileExists(atPath: installed.path) {
+            try binary.write(to: installed, options: .atomic)
+        }
+        if !files.isExecutableFile(atPath: installed.path) {
+            try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: installed.path)
+        }
+        // Older macOS versions may load this Swift back-deployment library from Xcode.
+        // Keep the loaded copy alongside the executable so it survives toolchain updates.
+        let compatibilityLibrary = "libswiftCompatibilitySpan.dylib"
+        let installedLibrary = release.appendingPathComponent(compatibilityLibrary)
+        if !files.fileExists(atPath: installedLibrary.path),
+           let loadedPath = (0..<_dyld_image_count()).lazy
+               .compactMap({ _dyld_get_image_name($0) })
+               .map({ String(cString: $0) })
+               .first(where: { $0.hasSuffix("/" + compatibilityLibrary) && files.fileExists(atPath: $0) }) {
+            try files.copyItem(
+                at: URL(fileURLWithPath: loadedPath).resolvingSymlinksInPath(),
+                to: installedLibrary
+            )
+        }
+        let previous = files.fileExists(atPath: plist.path) ? try Data(contentsOf: plist) : nil
+        if previous == nil, try isLoaded() {
+            throw ValidationError(
+                "Cannot safely reinstall \(LaunchAgent.label): the service is loaded but its plist is missing."
+            )
+        }
+        let template = previous ?? Data(LaunchAgent.plist(executablePath: installed.path).utf8)
+        guard var settings = try PropertyListSerialization.propertyList(from: template, format: nil) as? [String: Any],
+              settings["Label"] as? String == LaunchAgent.label,
+              var arguments = settings["ProgramArguments"] as? [String],
+              arguments.dropFirst().first == "serve" else {
+            throw ValidationError("Expected the LaunchAgent plist to run 'reminders serve'.")
+        }
+        var serve = try ServeCommand.parse(Array(arguments.dropFirst(2)))
+        guard !serve.generateToken else {
+            throw ValidationError("The LaunchAgent cannot use --generate-token.")
+        }
+        if let tailscaleServePath {
+            let tokenFileArguments = serve.tokenFile == TokenFile.defaultPath ? [] : ["--token-file", serve.tokenFile]
+            let serveArguments = launchAgentServeArguments(path: tailscaleServePath) + tokenFileArguments
+            serve = try ServeCommand.parse(serveArguments)
+            arguments = [installed.path, "serve"] + serveArguments
+        }
+        if !serve.tokenFile.hasPrefix("/") {
+            let workingDirectory = settings["WorkingDirectory"] as? String ?? "/"
+            serve.tokenFile = URL(fileURLWithPath: workingDirectory, isDirectory: true)
+                .appendingPathComponent(serve.tokenFile).path
+        }
+        let configuration = try serve.serverConfiguration()
+        arguments[0] = installed.path
+        settings["ProgramArguments"] = arguments
+        settings.removeValue(forKey: "Program")
+        let definition = try PropertyListSerialization.data(fromPropertyList: settings, format: .xml, options: 0)
+
+        progress("Starting the LaunchAgent.")
+        let wasRunning = try stop()
+        do {
+            try definition.write(to: plist, options: .atomic)
+            try start()
+            try await check(configuration)
+        } catch {
+            do {
+                _ = try stop()
+                if let previous {
+                    try previous.write(to: plist, options: .atomic)
+                    if wasRunning { try start() }
+                } else if files.fileExists(atPath: plist.path) {
+                    try files.removeItem(at: plist)
+                }
+            } catch let rollbackError {
+                throw ValidationError("\(error.localizedDescription) The previous release was kept, "
+                    + "but restoring its LaunchAgent failed: \(rollbackError.localizedDescription)")
+            }
+            throw error
+        }
+
+        // Only prune managed release directories, never paths from a legacy plist.
+        do {
+            let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey]
+            for old in try files.contentsOfDirectory(at: releases, includingPropertiesForKeys: keys)
+                where old.lastPathComponent != digest
+                    && old.lastPathComponent.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil {
+                let values = try old.resourceValues(forKeys: Set(keys))
+                if values.isDirectory == true, values.isSymbolicLink == false,
+                   files.fileExists(atPath: old.appendingPathComponent("reminders").path) {
+                    try files.removeItem(at: old)
+                }
+            }
+        } catch {
+            print("The LaunchAgent was verified. Could not prune all previous releases.")
+        }
+        print("Installed and verified \(LaunchAgent.label).")
+        print("Release: \(release.path)")
+        print("Logs: \(LaunchAgent.logDirectory)")
+    }
+
+    struct Install: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
             abstract: "Install and start the LaunchAgent (runs at login, restarts on crashes)."
         )
@@ -219,15 +319,10 @@ struct AgentCommand: ParsableCommand {
             }
         }
 
-        func run() throws {
-            let source = Bundle.main.executablePath ?? CommandLine.arguments[0]
-            let executable = LaunchAgent.executablePath
-            let executableContents = try Data(contentsOf: URL(fileURLWithPath: source))
-            let previousExecutable = FileManager.default.fileExists(atPath: executable)
-                ? try Data(contentsOf: URL(fileURLWithPath: executable)) : nil
-            let serveArguments = AgentCommand.launchAgentServeArguments(
-                path: tailscaleServePath
-            )
+        func run() async throws {
+            let executable = Bundle.main.executablePath ?? CommandLine.arguments[0]
+            let releases = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Application Support/reminders-mcp/releases")
             try FileManager.default.createDirectory(
                 atPath: (LaunchAgent.plistPath as NSString).deletingLastPathComponent,
                 withIntermediateDirectories: true
@@ -236,23 +331,25 @@ struct AgentCommand: ParsableCommand {
                 atPath: LaunchAgent.logDirectory,
                 withIntermediateDirectories: true
             )
-            let snapshot = try AgentCommand.captureLaunchAgentSnapshot()
-            try AgentCommand.performInstallation {
-                try AgentCommand.unloadIfLoaded()
-                try AgentCommand.installExecutable(contents: executableContents, atPath: executable)
-                try LaunchAgent.plist(
-                    executablePath: executable,
-                    serveArguments: serveArguments
-                )
-                    .write(toFile: LaunchAgent.plistPath, atomically: true, encoding: .utf8)
-
-                try AgentCommand.bootstrapLaunchAgent(errorPrefix: "launchctl bootstrap failed")
-
+            try await AgentCommand.install(
+                from: URL(fileURLWithPath: executable),
+                releases: releases,
+                plist: URL(fileURLWithPath: LaunchAgent.plistPath),
+                tailscaleServePath: tailscaleServePath,
+                isLoaded: { try AgentCommand.launchctl(["print", AgentCommand.serviceTarget]).status == 0 },
+                stop: AgentCommand.unloadIfLoaded,
+                start: AgentCommand.bootstrap
+            ) { configuration in
+                let host = try await AgentCommand.listenerHost(port: configuration.port)
+                AgentCommand.progress("Checking Reminders access. Approve access only if macOS prompts.")
+                try await checkRemindersAccess(ServerConfiguration(
+                    host: host, port: configuration.port, token: configuration.token
+                ))
                 if let tailscaleServePath {
-                    let arguments = AgentCommand.tailscaleServeArguments(
-                        path: tailscaleServePath
+                    AgentCommand.progress("Configuring the Tailscale Serve route.")
+                    let (status, output) = try AgentCommand.tailscale(
+                        AgentCommand.tailscaleServeArguments(path: tailscaleServePath)
                     )
-                    let (status, output) = try AgentCommand.tailscale(arguments)
                     guard status == 0 else {
                         throw ValidationError("tailscale serve failed (\(status)): \(output)")
                     }
@@ -261,28 +358,7 @@ struct AgentCommand: ParsableCommand {
                             + "http://\(AgentCommand.localBindHost):\(ServeCommand.defaultPort)"
                     )
                 }
-            } rollback: {
-                // Stop the replacement before restoring the binary used by the old plist.
-                try AgentCommand.unloadIfLoaded()
-                if let previousExecutable {
-                    try AgentCommand.installExecutable(contents: previousExecutable, atPath: executable)
-                } else if FileManager.default.fileExists(atPath: executable) {
-                    try FileManager.default.removeItem(atPath: executable)
-                }
-                try AgentCommand.restoreLaunchAgent(snapshot)
             }
-
-            print("Installed \(LaunchAgent.label): runs '\(executable) serve' at login, restarts on crashes.")
-            print("Logs: \(LaunchAgent.logDirectory)")
-            print("""
-
-            The agent uses its own copy; rebuilding or moving the checkout will not change it.
-            To update it, run 'reminders agent install' from the new build with the same options.
-
-            macOS may require Reminders access for the installed copy after an install or update.
-            Run this command in Terminal and grant access if prompted:
-              "\(executable)" show-lists
-            """)
         }
     }
 

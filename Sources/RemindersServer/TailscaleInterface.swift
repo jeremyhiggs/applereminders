@@ -77,10 +77,11 @@ public func systemInterfaces() -> [NetworkInterface] {
             NI_NUMERICHOST
         )
         guard status == 0 else { continue }
+        let address = String(decoding: host.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
         result.append(
             NetworkInterface(
                 name: String(cString: entry.ifa_name),
-                address: String(cString: host)
+                address: address
             )
         )
     }

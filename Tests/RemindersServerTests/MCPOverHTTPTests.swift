@@ -126,6 +126,39 @@ struct MCPOverHTTPTests {
         }
     }
 
+    @Test(arguments: [true, false])
+    func startupCheckRequiresRemindersAccess(granted: Bool) async throws {
+        let (backend, store) = makeTestStore()
+        backend.authorizationStatus = .notDetermined
+        backend.accessRequestResult = granted
+        backend.addCalendar(named: "Private test calendar")
+        let app = makeTestApp(store: store)
+        try await app.test(.live) { client in
+            let port = try #require(client.port)
+            let configuration = ServerConfiguration(host: "localhost", port: port, token: testToken)
+            if granted {
+                try await checkRemindersAccess(configuration)
+            } else {
+                await #expect(throws: RemindersStartupError.toolFailed) {
+                    try await checkRemindersAccess(configuration)
+                }
+            }
+            #expect(backend.accessRequestCount == 1)
+        }
+    }
+
+    @Test func startupCheckRejectsWrongToken() async throws {
+        let (_, store) = makeTestStore()
+        let app = makeTestApp(store: store)
+        try await app.test(.live) { client in
+            let port = try #require(client.port)
+            let configuration = ServerConfiguration(host: "localhost", port: port, token: "wrong-token")
+            await #expect(throws: RemindersStartupError.invalidResponse) {
+                try await checkRemindersAccess(configuration)
+            }
+        }
+    }
+
     @Test func mcpWithoutTokenIs401() async throws {
         let (_, store) = makeTestStore()
         let app = makeTestApp(store: store)

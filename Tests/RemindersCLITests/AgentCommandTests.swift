@@ -2,40 +2,12 @@
 // ABOUTME: Keeps uninstall idempotent without claiming success while a service remains loaded.
 
 import Foundation
-import Testing
 import RemindersServer
+import Testing
 @testable import reminders
 
 @Suite("agent command")
 struct AgentCommandTests {
-
-    @Test func installedExecutableSurvivesSourceRemovalAndFailedUpdate() throws {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let source = directory.appendingPathComponent("build/reminders")
-        let installed = directory.appendingPathComponent("Application Support/reminders-mcp/reminders")
-        let original = Data("original executable".utf8)
-        try AgentCommand.installExecutable(contents: original, atPath: source.path)
-        try AgentCommand.installExecutable(contents: Data(contentsOf: source), atPath: installed.path)
-        try FileManager.default.removeItem(at: source.deletingLastPathComponent())
-
-        #expect(try Data(contentsOf: installed) == original)
-        #expect(FileManager.default.isExecutableFile(atPath: installed.path))
-
-        struct InstallFailure: Error {}
-        #expect(throws: InstallFailure.self) {
-            try AgentCommand.performInstallation {
-                try AgentCommand.installExecutable(contents: Data("updated executable".utf8), atPath: installed.path)
-                throw InstallFailure()
-            } rollback: {
-                try AgentCommand.installExecutable(contents: original, atPath: installed.path)
-            }
-        }
-        #expect(try Data(contentsOf: installed) == original)
-        #expect(FileManager.default.isExecutableFile(atPath: installed.path))
-    }
 
     @Test func installAcceptsACustomTailscaleServePath() throws {
         let command = try AgentCommand.Install.parse([
@@ -127,24 +99,6 @@ struct AgentCommandTests {
         #expect(try AgentCommand.tailscaleServePath(plistContents: plist) == nil)
     }
 
-    @Test func failedInstallationRunsRollbackAndRethrowsTheOriginalError() {
-        struct InstallFailure: Error {}
-        var didRollback = false
-
-        do {
-            try AgentCommand.performInstallation {
-                throw InstallFailure()
-            } rollback: {
-                didRollback = true
-            }
-            Issue.record("Expected installation to fail")
-        } catch {
-            #expect(error is InstallFailure)
-        }
-
-        #expect(didRollback)
-    }
-
     @Test func successfulBootoutIsAccepted() throws {
         try AgentCommand.validateBootout(
             status: 0,
@@ -169,5 +123,97 @@ struct AgentCommandTests {
                 serviceStillLoaded: true
             )
         }
+    }
+
+    @Test(arguments: [true, false], [true, false])
+    func upgradeKeepsPreviousReleaseUntilReadSucceeds(readSucceeds: Bool, changeRoute: Bool) async throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: root) }
+        let releases = root.appendingPathComponent("releases")
+        let previous = releases
+            .appendingPathComponent(String(repeating: "a", count: 64))
+            .appendingPathComponent("reminders")
+        try files.createDirectory(at: previous.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("previous executable".utf8).write(to: previous)
+        let plist = root.appendingPathComponent("agent.plist")
+        let token = root.appendingPathComponent("token")
+        try Data("test-token".utf8).write(to: token)
+        let originalPath = "/custom/reminders-mcp"
+        let updatedPath = changeRoute ? "/updated/reminders-mcp" : nil
+        let originalServeArguments = [
+            "serve", "--bind", "127.0.0.1", "--port", "8736",
+            "--external-base-path", originalPath, "--token-file", token.path,
+        ]
+        let expectedPort = changeRoute ? 7364 : 8736
+        let expectedServeArguments = [
+            "serve", "--bind", "127.0.0.1", "--port", String(expectedPort),
+            "--external-base-path", updatedPath ?? originalPath, "--token-file", token.path,
+        ]
+        var definition = try #require(
+            PropertyListSerialization.propertyList(
+                from: Data(LaunchAgent.plist(executablePath: previous.path).utf8), format: nil
+            ) as? [String: Any]
+        )
+        definition["ProgramArguments"] = [previous.path] + originalServeArguments
+        let original = try PropertyListSerialization.data(fromPropertyList: definition, format: .xml, options: 0)
+        try original.write(to: plist)
+
+        let executable = root.appendingPathComponent("build/reminders")
+        try files.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("new executable".utf8).write(to: executable)
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        var running: URL? = previous
+        var candidate: URL?
+
+        do {
+            try await AgentCommand.install(
+                from: executable, releases: releases, plist: plist,
+                tailscaleServePath: updatedPath,
+                isLoaded: { running != nil },
+                stop: {
+                    let wasRunning = running != nil
+                    running = nil
+                    return wasRunning
+                },
+                start: {
+                    let definition = try PropertyListSerialization.propertyList(
+                        from: Data(contentsOf: plist), format: nil
+                    )
+                    let arguments = try #require((definition as? [String: Any])?["ProgramArguments"] as? [String])
+                    let program = try #require(arguments.first)
+                    let expected = program == previous.path ? originalServeArguments : expectedServeArguments
+                    #expect(Array(arguments.dropFirst()) == expected)
+                    running = URL(fileURLWithPath: program)
+                },
+                check: { configuration in
+                    let installed = try #require(running)
+                    candidate = installed
+                    #expect(configuration.host == "127.0.0.1")
+                    #expect(configuration.port == expectedPort)
+                    #expect(configuration.token == "test-token")
+                    #expect(configuration.externalBasePath == updatedPath ?? originalPath)
+                    #expect(installed.deletingLastPathComponent().deletingLastPathComponent().path == releases.path)
+                    #expect(try Data(contentsOf: installed) == Data("new executable".utf8))
+                    #expect(files.isExecutableFile(atPath: installed.path))
+                    #expect(files.fileExists(atPath: previous.path))
+                    if !readSucceeds { throw TestFailure.accessDenied }
+                }
+            )
+            #expect(readSucceeds)
+        } catch TestFailure.accessDenied {
+            #expect(!readSucceeds)
+        }
+
+        #expect(running == (readSucceeds ? candidate : previous))
+        #expect(files.fileExists(atPath: previous.path) == !readSucceeds)
+        if !readSucceeds {
+            #expect(try Data(contentsOf: plist) == original)
+        }
+    }
+
+    private enum TestFailure: Error {
+        case accessDenied
     }
 }
