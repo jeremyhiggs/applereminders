@@ -3,7 +3,7 @@ name: Dependency audit
 
 on:
   schedule:
-    - cron: '23 4 * * 1'
+    - cron: '0 0 * * 1'
   workflow_dispatch:
 
 permissions:
@@ -24,4 +24,4 @@ jobs:
           version: v0.77.0
           cache: false
       - name: Audit Swift dependencies
-        run: trivy fs --scanners vuln --pkg-types library --exit-code 1 Package.resolved
+        run: scripts/dependency-audit.sh
