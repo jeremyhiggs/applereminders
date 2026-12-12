@@ -3,6 +3,8 @@ name: Dependency audit
 
 on:
   pull_request:
+  push:
+    branches: [main]
   schedule:
     - cron: '0 0 * * 1'
   workflow_dispatch:
@@ -20,7 +22,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Trivy
-        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        uses: aquasecurity/setup-trivy@a0e5e8d8f5936915ac0292775f38a64d6fabe7a7 # v0.3.1 + disable checkout credential persistence
         with:
           version: v0.77.0
           cache: false
