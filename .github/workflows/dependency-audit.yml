@@ -3,6 +3,8 @@ name: Dependency audit
 
 on:
   pull_request:
+  push:
+    branches: [main]
   schedule:
     - cron: '0 0 * * 1'
   workflow_dispatch:
@@ -15,14 +17,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - name: Check out source
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          persist-credentials: false
+      # The installer uses and removes a trivy/ directory in the workspace.
       - name: Install Trivy
-        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        uses: aquasecurity/setup-trivy@a0e5e8d8f5936915ac0292775f38a64d6fabe7a7 # v0.3.1 + disable checkout credential persistence
         with:
           version: v0.77.0
           cache: false
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Audit Swift dependencies
         run: scripts/dependency-audit.sh
